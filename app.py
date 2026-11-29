@@ -5,12 +5,7 @@ import csv
 import io
 from datetime import datetime
 
-import requests
 import streamlit as st
-from dotenv import load_dotenv
-
-
-load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "health_records.json")
@@ -32,6 +27,48 @@ def load_patients():
 def save_patients(patients):
     with open(DATA_FILE, "w", encoding="utf-8") as file:
         json.dump(patients, file, indent=2, ensure_ascii=False)
+
+
+def format_patient_code(patient_id):
+    return f"PAT-{patient_id:04d}"
+
+
+def next_patient_id(patients):
+    return max((patient["id"] for patient in patients), default=0) + 1
+
+
+def backfill_patient_codes():
+    """Give records saved before this feature a generated patient code."""
+    patients = load_patients()
+    changed = False
+    for patient in patients:
+        if not patient.get("patient_code"):
+            patient["patient_code"] = format_patient_code(patient["id"])
+            changed = True
+    if changed:
+        save_patients(patients)
+
+
+def normalize_name(value):
+    return " ".join((value or "").split()).lower()
+
+
+def find_duplicate(patients, full_name, date_of_birth, email, exclude_id=None):
+    """Return (existing_patient, reason) if this patient is already registered.
+
+    A patient counts as a duplicate when the email matches (case-insensitive)
+    or when the full name and date of birth both match.
+    """
+    email_key = (email or "").strip().lower()
+    name_key = normalize_name(full_name)
+    for patient in patients:
+        if patient["id"] == exclude_id:
+            continue
+        if email_key and patient["email"].strip().lower() == email_key:
+            return patient, "email address"
+        if normalize_name(patient["full_name"]) == name_key and patient["date_of_birth"] == date_of_birth:
+            return patient, "name and date of birth"
+    return None, None
 
 
 def parse_date(value):
@@ -100,50 +137,16 @@ def local_health_assessment(glucose, haemoglobin, cholesterol):
     return "Screening note: " + "; ".join(findings) + ". Confirm with a qualified healthcare professional."
 
 
+
 def call_external_ai(glucose, haemoglobin, cholesterol):
-    api_url = os.getenv("AI_API_URL", "https://api.openai.com/v1/chat/completions")
-    api_key = os.getenv("AI_API_KEY", "").strip()
-    model = os.getenv("AI_API_MODEL", "gpt-4o-mini")
-
-    if not api_key:
-        return (
-            local_health_assessment(glucose, haemoglobin, cholesterol),
-            "Local screening fallback (set AI_API_KEY to enable external AI)",
-        )
-
-    prompt = (
-        "Act as a conservative health-screening assistant. "
-        "Provide a short possible-risk note for these blood test values. "
-        "Do not diagnose or prescribe. "
-        f"Glucose: {glucose} mg/dL; "
-        f"Haemoglobin: {haemoglobin} g/dL; "
-        f"Cholesterol: {cholesterol} mg/dL."
+    remarks = local_health_assessment(
+        glucose,
+        haemoglobin,
+        cholesterol
     )
 
-    try:
-        response = requests.post(
-            api_url,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "You provide brief, cautious medical screening notes."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.2,
-            },
-            timeout=20,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        remarks = payload["choices"][0]["message"]["content"].strip()
-        return remarks, f"External AI ({model})"
-    except (requests.RequestException, KeyError, IndexError, ValueError) as error:
-        fallback = local_health_assessment(glucose, haemoglobin, cholesterol)
-        return fallback, f"Local fallback because external API failed: {type(error).__name__}"
+    return remarks, "Local health screening completed"
+
 
 
 def list_patients():
@@ -153,10 +156,11 @@ def list_patients():
 def create_patient(full_name, date_of_birth, email, glucose, haemoglobin, cholesterol, remarks):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     patients = load_patients()
-    patient_id = max((patient["id"] for patient in patients), default=0) + 1
+    patient_id = next_patient_id(patients)
     patients.append(
         {
             "id": patient_id,
+            "patient_code": format_patient_code(patient_id),
             "full_name": full_name,
             "date_of_birth": date_of_birth,
             "email": email,
@@ -169,7 +173,7 @@ def create_patient(full_name, date_of_birth, email, glucose, haemoglobin, choles
         }
     )
     save_patients(patients)
-    return patient_id
+    return patient_id, format_patient_code(patient_id)
 
 
 def update_patient(patient_id, full_name, date_of_birth, email, glucose, haemoglobin, cholesterol, remarks):
@@ -199,6 +203,7 @@ def delete_patient(patient_id):
 
 
 init_storage()
+backfill_patient_codes()
 st.set_page_config(page_title="Health Prediction", page_icon="✚", layout="wide")
 
 st.markdown(
@@ -395,14 +400,34 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+def flash(message, level="success"):
+    st.session_state.flash = (level, message)
+
+
+def show_flash():
+    pending = st.session_state.pop("flash", None)
+    if pending:
+        level, message = pending
+        getattr(st, level)(message)
+
+
 def hero(title, subtitle):
     st.markdown(
         f'<section class="hero"><div class="hero-icon">✚</div>'
         f'<div><h1>{title}</h1><p>{subtitle}</p></div></section>',
         unsafe_allow_html=True,
     )
+    show_flash()
 
 def patient_form(editing=None, key_prefix="new"):
+    if editing is None:
+        upcoming_code = format_patient_code(next_patient_id(list_patients()))
+        st.text_input(
+            "Patient ID (auto-generated)",
+            value=upcoming_code,
+            disabled=True,
+            key=f"pid-{upcoming_code}",
+        )
     with st.form(f"patient-form-{key_prefix}", clear_on_submit=(editing is None)):
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -422,14 +447,26 @@ def patient_form(editing=None, key_prefix="new"):
             for message in errors.values():
                 st.error(message)
             return
+        dob_text = parsed_date.strftime("%d/%m/%Y")
+        duplicate, reason = find_duplicate(
+            list_patients(), full_name, dob_text, email,
+            exclude_id=editing["id"] if editing else None,
+        )
+        if duplicate:
+            st.error(
+                f"Duplicate patient: a record with the same {reason} already exists "
+                f"({duplicate['patient_code']} — {duplicate['full_name']}). "
+                "Use Manage Patients to edit the existing record instead."
+            )
+            return
         remarks, api_source = call_external_ai(blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"])
         if editing:
-            update_patient(editing["id"], full_name.strip(), parsed_date.strftime("%d/%m/%Y"), email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
+            update_patient(editing["id"], full_name.strip(), dob_text, email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
             st.session_state.editing_id = None
-            st.success(f"Patient updated successfully. {api_source}")
+            flash(f"Patient {editing['patient_code']} updated successfully. {api_source}")
         else:
-            create_patient(full_name.strip(), parsed_date.strftime("%d/%m/%Y"), email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
-            st.success(f"Patient registered successfully. {api_source}")
+            _, new_code = create_patient(full_name.strip(), dob_text, email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
+            flash(f"Patient registered successfully. Patient ID: {new_code}. {api_source}")
         st.rerun()
 
 if "editing_id" not in st.session_state:
@@ -452,7 +489,7 @@ if page == "Dashboard":
     with download_col:
         output = io.StringIO()
         fieldnames = [
-            "id", "full_name", "date_of_birth", "email", "glucose",
+            "id", "patient_code", "full_name", "date_of_birth", "email", "glucose",
             "haemoglobin", "cholesterol", "remarks",
         ]
         writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
@@ -473,7 +510,7 @@ if page == "Dashboard":
         with filter_col1:
             record_search = st.text_input(
                 "Filter recent records",
-                placeholder="Search name, email, or ID",
+                placeholder="Search name, email, or patient ID",
                 key="recent-record-filter",
             )
         with filter_col2:
@@ -497,6 +534,7 @@ if page == "Dashboard":
                 if query in p["full_name"].lower()
                 or query in p["email"].lower()
                 or query in str(p["id"])
+                or query in p["patient_code"].lower()
             ]
         if glucose_filter == "Normal / Below 100":
             filtered_patients = [p for p in filtered_patients if p["glucose"] < 100]
@@ -534,7 +572,7 @@ if page == "Dashboard":
         recent_patients = filtered_patients[start:start + records_per_page]
         table_rows = [
             {
-                "ID": p["id"],
+                "Patient ID": p["patient_code"],
                 "Patient": p["full_name"],
                 "Date of Birth": p["date_of_birth"],
                 "Email": p["email"],
@@ -552,7 +590,7 @@ if page == "Dashboard":
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "ID": st.column_config.NumberColumn(width="small"),
+                    "Patient ID": st.column_config.TextColumn(width="small"),
                     "Patient": st.column_config.TextColumn(width="medium"),
                     "Email": st.column_config.TextColumn(width="medium"),
                 },
@@ -567,7 +605,7 @@ elif page == "Health Assessment":
     if not patients:
         st.info("Register a patient before running an assessment.")
     else:
-        choices = {f"#{p['id']} — {p['full_name']}": p["id"] for p in patients}
+        choices = {f"{p['patient_code']} — {p['full_name']}": p["id"] for p in patients}
         selected = st.selectbox("Select Patient", list(choices))
         patient = next(p for p in patients if p["id"] == choices[selected])
         c1, c2, c3 = st.columns(3)
@@ -580,7 +618,7 @@ elif page == "Manage Patients":
     hero("Manage Patients", "Edit or delete patient records")
     editing = next((p for p in patients if p["id"] == st.session_state.editing_id), None)
     if editing:
-        st.subheader(f"Editing #{editing['id']} — {editing['full_name']}")
+        st.subheader(f"Editing {editing['patient_code']} — {editing['full_name']}")
         patient_form(editing, f"edit-{editing['id']}")
         if st.button("✕ Cancel Edit"):
             st.session_state.editing_id = None
@@ -593,7 +631,7 @@ elif page == "Manage Patients":
             with st.container(border=True):
                 c1, c2, c3 = st.columns([2.4, 2.2, 1.2])
                 with c1:
-                    st.markdown(f"**#{patient['id']} — {patient['full_name']}**")
+                    st.markdown(f"**{patient['patient_code']} — {patient['full_name']}**")
                     st.caption(f"{patient['email']} · DOB {patient['date_of_birth']}")
                 with c2:
                     st.markdown(f"Glucose {patient['glucose']} · Hb {patient['haemoglobin']} · Cholesterol {patient['cholesterol']}")
@@ -604,7 +642,7 @@ elif page == "Manage Patients":
                         st.rerun()
                     if st.button("🗑 Delete", key=f"delete-{patient['id']}", width="stretch"):
                         delete_patient(patient["id"])
-                        st.success(f"Patient #{patient['id']} deleted.")
+                        flash(f"Patient {patient['patient_code']} deleted.")
                         st.rerun()
 
 elif page == "Patient History":
@@ -618,15 +656,17 @@ elif page == "Patient History":
             if query in p["full_name"].lower()
             or query in p["email"].lower()
             or query in str(p["id"])
+            or query in p["patient_code"].lower()
         ]
     st.caption(f"{len(filtered)} matching record(s)")
     if not filtered:
         st.info("No patient history matches your search.")
     else:
         for patient in filtered:
-            with st.expander(f"#{patient['id']} — {patient['full_name']}", expanded=False):
+            with st.expander(f"{patient['patient_code']} — {patient['full_name']}", expanded=False):
                 c1, c2 = st.columns(2)
                 with c1:
+                    st.write("**Patient ID:**", patient["patient_code"])
                     st.write("**Email:**", patient["email"])
                     st.write("**Date of Birth:**", patient["date_of_birth"])
                     st.write("**Created:**", patient["created_at"])
@@ -634,5 +674,5 @@ elif page == "Patient History":
                     st.write("**Glucose:**", f"{patient['glucose']} mg/dL")
                     st.write("**Haemoglobin:**", f"{patient['haemoglobin']} g/dL")
                     st.write("**Cholesterol:**", f"{patient['cholesterol']} mg/dL")
-                st.write("**AI Screening Remark:**")
+                st.write("**Remarks:**")
                 st.caption(patient["remarks"])
