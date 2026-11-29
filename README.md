@@ -13,7 +13,7 @@ Streamlit CRUD web application for patient blood-test records and AI-assisted sc
 ## Run in VS Code
 
 1. Open VS Code.
-2. Select **File > Open Folder** and open `C:\Users\naren\health-prediction-app`.
+2. Select **File > Open Folder** 
 3. Open a terminal in VS Code with **Terminal > New Terminal**.
 4. Move to the project folder:
 
