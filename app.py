@@ -6,6 +6,10 @@ import io
 from datetime import datetime
 
 import streamlit as st
+from dotenv import load_dotenv
+from google import genai
+
+load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "health_records.json")
@@ -139,14 +143,49 @@ def local_health_assessment(glucose, haemoglobin, cholesterol):
 
 
 def call_external_ai(glucose, haemoglobin, cholesterol):
-    remarks = local_health_assessment(
-        glucose,
-        haemoglobin,
-        cholesterol
-    )
+    api_key = os.getenv("GEMINI_API_KEY")
 
-    return remarks, "Local health screening completed"
+    if not api_key:
+        return (
+            local_health_assessment(
+                glucose, haemoglobin, cholesterol
+            ),
+            "Local fallback - API key not configured"
+        )
 
+    try:
+        client = genai.Client(api_key=api_key)
+
+        prompt = f"""
+        Review these blood test values for general health screening:
+
+        Glucose: {glucose}
+        Haemoglobin: {haemoglobin}
+        Cholesterol: {cholesterol}
+
+        Explain any values that may need attention.
+        Provide a brief, clear screening observation.
+        Do not diagnose any disease or prescribe treatment.
+        Recommend consulting a qualified healthcare professional.
+        """
+
+        response = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=prompt
+        )
+
+        if response.text:
+            return response.text.strip(), "Gemini AI"
+
+        raise ValueError("Gemini returned an empty response")
+
+    except Exception as e:
+        return (
+            local_health_assessment(
+                glucose, haemoglobin, cholesterol
+            ),
+            f"Local fallback - Gemini API unavailable: {str(e)[:150]}"
+        )
 
 
 def list_patients():
