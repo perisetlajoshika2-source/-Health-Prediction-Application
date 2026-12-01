@@ -3,6 +3,7 @@ import re
 import json
 import csv
 import io
+import time
 from datetime import datetime
 
 import streamlit as st
@@ -141,52 +142,72 @@ def local_health_assessment(glucose, haemoglobin, cholesterol):
     return "Screening note: " + "; ".join(findings) + ". Confirm with a qualified healthcare professional."
 
 
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.7-flash",
+]
+
 
 def call_external_ai(glucose, haemoglobin, cholesterol):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
         return (
-            local_health_assessment(
-                glucose, haemoglobin, cholesterol
-            ),
-            "Local fallback - API key not configured"
+            local_health_assessment(glucose, haemoglobin, cholesterol),
+            "Local fallback - API key not configured",
         )
 
-    try:
-        client = genai.Client(api_key=api_key)
+    preferred = (os.getenv("GEMINI_MODEL") or "").strip()
+    models = list(dict.fromkeys(m for m in [preferred, *GEMINI_FALLBACK_MODELS] if m))
 
-        prompt = f"""
-        Review these blood test values for general health screening:
+    prompt = f"""
+    Review these blood test values for general health screening:
 
-        Glucose: {glucose}
-        Haemoglobin: {haemoglobin}
-        Cholesterol: {cholesterol}
+    Glucose: {glucose}
+    Haemoglobin: {haemoglobin}
+    Cholesterol: {cholesterol}
 
-        Explain any values that may need attention.
-        Provide a brief, clear screening observation.
-        Do not diagnose any disease or prescribe treatment.
-        Recommend consulting a qualified healthcare professional.
-        """
+    In 2-3 sentences, give a brief health screening observation.
+    Mention values that may need attention.
+    Do not diagnose diseases or prescribe treatment.
+    Recommend consulting a qualified healthcare professional.
+    """
 
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt
-        )
+    client = genai.Client(api_key=api_key)
+    problems = []
 
-        if response.text:
-            return response.text.strip(), "Gemini AI"
+    for model in models:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config={"temperature": 0.2, "max_output_tokens": 800},
+                )
+                if response.text:
+                    return response.text.strip(), f"Gemini AI ({model})"
+                problems.append(f"{model}: empty response")
+                break
+            except Exception as e:
+                text = str(e)
+                if any(k in text for k in ("API_KEY_INVALID", "PERMISSION_DENIED", "UNAUTHENTICATED")):
+                    return (
+                        local_health_assessment(glucose, haemoglobin, cholesterol),
+                        "Local fallback - Gemini rejected the API key, check GEMINI_API_KEY",
+                    )
+                busy = any(k in text for k in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+                if busy and attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                problems.append(f"{model}: {'busy' if busy else text[:80]}")
+                break
 
-        raise ValueError("Gemini returned an empty response")
-
-    except Exception as e:
-        return (
-            local_health_assessment(
-                glucose, haemoglobin, cholesterol
-            ),
-            f"Local fallback - Gemini API unavailable: {str(e)[:150]}"
-        )
-
+    return (
+        local_health_assessment(glucose, haemoglobin, cholesterol),
+        "Local fallback - Gemini unavailable (" + "; ".join(problems)[:300] + ")",
+    )
 
 def list_patients():
     return sorted(load_patients(), key=lambda patient: patient["id"])
@@ -439,15 +460,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-def flash(message, level="success"):
-    st.session_state.flash = (level, message)
+def flash(message, level="success", note=None):
+    st.session_state.flash = (level, message, note)
 
 
 def show_flash():
     pending = st.session_state.pop("flash", None)
     if pending:
-        level, message = pending
+        level, message, note = pending
         getattr(st, level)(message)
+        if level == "success":
+            st.toast(message, icon="✅")
+        if note:
+            st.caption(note)
 
 
 def hero(title, subtitle):
@@ -478,7 +503,7 @@ def patient_form(editing=None, key_prefix="new"):
         with c3:
             email = st.text_input("Email Address", value=editing["email"] if editing else "", key=f"email-{key_prefix}")
             cholesterol = st.number_input("Cholesterol", min_value=0.0, step=0.1, value=float(editing["cholesterol"]) if editing else 0.0, key=f"cholesterol-{key_prefix}")
-        submitted = st.form_submit_button("Update Patient" if editing else "Save Patient", width="stretch")
+        submitted = st.form_submit_button("Update Patient" if editing else "Register Patient", width="stretch")
 
     if submitted:
         errors, parsed_date, blood_values = validate_patient(full_name, dob, email, glucose, haemoglobin, cholesterol)
@@ -502,10 +527,10 @@ def patient_form(editing=None, key_prefix="new"):
         if editing:
             update_patient(editing["id"], full_name.strip(), dob_text, email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
             st.session_state.editing_id = None
-            flash(f"Patient {editing['patient_code']} updated successfully. {api_source}")
+            flash(f"Patient {editing['patient_code']} updated successfully!", note=f"Remark source: {api_source}")
         else:
             _, new_code = create_patient(full_name.strip(), dob_text, email.strip(), blood_values["glucose"], blood_values["haemoglobin"], blood_values["cholesterol"], remarks)
-            flash(f"Patient registered successfully. Patient ID: {new_code}. {api_source}")
+            flash(f"Registered successfully! Patient ID: {new_code}", note=f"Remark source: {api_source}")
         st.rerun()
 
 if "editing_id" not in st.session_state:
